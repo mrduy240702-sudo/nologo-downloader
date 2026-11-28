@@ -56,3 +56,10 @@ After deployment, open `/api/health`. A successful V6.2 deployment returns:
 ## Privacy and access
 
 The app does not ask for or store the user's TikTok/Douyin account password or browser login cookies. It uses publicly accessible share URLs and an anonymous visitor session where required by the platform. A post that requires login, is private, or is blocked by platform verification may not be downloadable.
+
+
+## Tích hợp Kho của tui
+- Kho của tui gọi trực tiếp API V6.2 từ giao diện NoLogo tích hợp trong ứng dụng.
+- CORS chỉ cho phép origin GitHub Pages `https://mrduy240702-sudo.github.io`; không bật credential/cookie.
+- API expose `Content-Disposition` và hai header thống kê album để ứng dụng biết tên file và số media đã tải.
+- Các endpoint phân tích và tải vẫn giữ nguyên `/api/info` và `/api/download`. Backend không lưu tệp người dùng; ứng dụng Kho của tui lưu Blob về IndexedDB cục bộ trên thiết bị.

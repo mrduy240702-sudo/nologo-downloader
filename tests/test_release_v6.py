@@ -24,3 +24,25 @@ class StableReleaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KhoCuaTuiCorsTests(unittest.TestCase):
+    def test_only_kho_cua_tui_pages_origin_is_allowed(self):
+        from app import app, KHO_CUA_TUI_ORIGINS
+        from fastapi.middleware.cors import CORSMiddleware
+
+        self.assertEqual(KHO_CUA_TUI_ORIGINS, [
+            "https://mrduy240702-sudo.github.io"
+        ])
+        middleware = next(
+            item for item in app.user_middleware if item.cls is CORSMiddleware
+        )
+        self.assertEqual(middleware.kwargs["allow_origins"], KHO_CUA_TUI_ORIGINS)
+        self.assertFalse(middleware.kwargs["allow_credentials"])
+        self.assertIn("POST", middleware.kwargs["allow_methods"])
+        self.assertIn("Content-Disposition", middleware.kwargs["expose_headers"])
+        self.assertIn("X-NoLogo-Saved-Assets", middleware.kwargs["expose_headers"])
+
+
+if __name__ == "__main__":
+    unittest.main()
