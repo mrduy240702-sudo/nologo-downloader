@@ -11,11 +11,31 @@ from urllib.parse import urlparse
 import requests
 import yt_dlp
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 app = FastAPI(title="NoLogo Downloader", version="6.2")
+
+# The native NoLogo screen inside Kho của tui calls this API cross-origin.
+# Keep the allow-list exact; this app does not need browser cookies or credentials.
+KHO_CUA_TUI_ORIGINS = [
+    "https://mrduy240702-sudo.github.io",
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=KHO_CUA_TUI_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-NoLogo-Partial-Download",
+        "X-NoLogo-Saved-Assets",
+    ],
+    max_age=600,
+)
 
 ALLOWED_HOSTS = {
     "tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com",
