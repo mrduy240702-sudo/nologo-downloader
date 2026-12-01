@@ -519,6 +519,31 @@ def has_audio_stream(path: Path) -> bool:
     )
     return result.returncode == 0 and "audio" in result.stdout.lower()
 
+def mux_external_audio(video_path: Path, audio_path: Path) -> Path:
+    """Add a separate public music track without re-encoding the video."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Máy chủ thiếu FFmpeg nên không thể ghép âm thanh vào video.")
+
+    output_path = video_path.with_name(video_path.stem + "_with_audio.mp4")
+    base = [
+        ffmpeg, "-y", "-i", str(video_path), "-i", str(audio_path),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+        "-shortest", "-movflags", "+faststart",
+    ]
+    # First preserve the original audio stream. If its codec is not supported
+    # in MP4, retry by transcoding audio only; the video stream remains untouched.
+    for audio_codec in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "192k"]):
+        result = subprocess.run(
+            base + audio_codec + [str(output_path)],
+            capture_output=True, text=True, timeout=180
+        )
+        if result.returncode == 0 and output_path.exists() and has_audio_stream(output_path):
+            return output_path
+        output_path.unlink(missing_ok=True)
+    detail = (result.stderr or result.stdout or "FFmpeg không ghép được âm thanh").strip()
+    raise RuntimeError(detail[-500:])
+
 
 def _download_douyin_asset(session, urls, media_kind: str, max_bytes: int):
     failures = []
@@ -692,16 +717,61 @@ def download(body: LinkRequest):
                     },
                 )
             file_path = temp_dir / f"douyin_{data['aweme_id']}.mp4"
-            with data["session"].get(data["play_url"], stream=True, headers={"Referer": "https://www.douyin.com/"}, timeout=(15, 90)) as response:
-                response.raise_for_status()
-                if "text/html" in response.headers.get("Content-Type", "").lower():
-                    raise RuntimeError("Douyin trả về HTML thay vì video.")
-                with file_path.open("wb") as out:
-                    for chunk in response.iter_content(256 * 1024):
-                        if chunk:
-                            out.write(chunk)
-            if file_path.stat().st_size < 1024:
-                raise RuntimeError("Tệp video Douyin không hợp lệ.")
+            video_urls = data.get("video_urls") or [data.get("play_url")]
+            download_errors = []
+            downloaded = False
+            for video_url in video_urls:
+                if not video_url:
+                    continue
+                try:
+                    with data["session"].get(
+                        video_url, stream=True,
+                        headers={"Referer": "https://www.douyin.com/"},
+                        timeout=(15, 90)
+                    ) as response:
+                        response.raise_for_status()
+                        if "text/html" in response.headers.get("Content-Type", "").lower():
+                            raise RuntimeError("Douyin trả HTML thay vì video.")
+                        with file_path.open("wb") as out:
+                            for chunk in response.iter_content(256 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                    if file_path.stat().st_size < 1024:
+                        raise RuntimeError("Tệp video Douyin không hợp lệ.")
+                    downloaded = True
+                    break
+                except Exception as exc:
+                    download_errors.append(str(exc)[:140])
+                    file_path.unlink(missing_ok=True)
+            if not downloaded:
+                raise RuntimeError("Không tải được luồng video Douyin: " + "; ".join(download_errors[:3]))
+
+            # Some Douyin posts expose the picture stream and soundtrack separately.
+            # Do not silently return a muted MP4 when a separate soundtrack is available.
+            if not has_audio_stream(file_path):
+                music_url = data.get("music_url")
+                if music_url and is_allowed_douyin_media_url(music_url):
+                    audio_path = temp_dir / "douyin_soundtrack.bin"
+                    with data["session"].get(
+                        music_url, stream=True,
+                        headers={"Referer": "https://www.douyin.com/"},
+                        timeout=(15, 90)
+                    ) as response:
+                        response.raise_for_status()
+                        if "text/html" in response.headers.get("Content-Type", "").lower():
+                            raise RuntimeError("Douyin trả HTML thay vì tệp âm thanh.")
+                        with audio_path.open("wb") as out:
+                            for chunk in response.iter_content(128 * 1024):
+                                if chunk:
+                                    out.write(chunk)
+                    if audio_path.stat().st_size < 512:
+                        raise RuntimeError("Luồng nhạc Douyin quá nhỏ hoặc không hợp lệ.")
+                    file_path = mux_external_audio(file_path, audio_path)
+                else:
+                    raise RuntimeError(
+                        "Video Douyin nguồn không có âm thanh và bài đăng không cung cấp "
+                        "đường dẫn nhạc công khai; mình không trả về MP4 bị câm."
+                    )
             return FileResponse(file_path, media_type="video/mp4", filename=file_path.name)
         except Exception as exc:
             raise HTTPException(422, f"Tải Douyin thất bại: {str(exc)[:650]}")
