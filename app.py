@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-app = FastAPI(title="NoLogo Downloader", version="6.2")
+app = FastAPI(title="NoLogo Downloader", version="6.3")
 
 # The native NoLogo screen inside Kho của tui calls this API cross-origin.
 # Keep the allow-list exact; this app does not need browser cookies or credentials.
@@ -493,19 +493,17 @@ def ydl_options():
 
 def tiktok_format_selector(quality: str) -> str:
     """
-    Prefer separate video and audio streams. Any combined-format fallback must
-    explicitly contain audio; never silently fall back to a video-only format.
-    Keep the original video codec and resolution (no video re-encoding).
+    Prefer AVC/H.264 first because some TikTok HEVC/bytevc1 downloads have
+    been reported with missing or unusable audio. Fall back to other codecs
+    only when TikTok does not expose an AVC stream. Every combined fallback
+    must contain audio; never select a video-only format.
     """
-    if quality == "best":
-        return "bestvideo*+bestaudio/best[acodec!=none]"
-    if quality in {"2160", "1440", "1080", "720", "480"}:
-        height = int(quality)
-        return (
-            f"bestvideo*[height<={height}]+bestaudio/"
-            f"best[height<={height}][acodec!=none]"
-        )
-    return "bestvideo+bestaudio/best[acodec!=none]"
+    cap = int(quality) if quality in {"2160", "1440", "1080", "720", "480"} else None
+    cap_filter = f"[height<={cap}]" if cap else ""
+    avc = f"bestvideo*[vcodec^=avc1]{cap_filter}+bestaudio"
+    any_video = f"bestvideo*{cap_filter}+bestaudio"
+    combined = f"best{cap_filter}[acodec!=none]"
+    return f"{avc}/{any_video}/{combined}"
 
 
 def has_audio_stream(path: Path) -> bool:
@@ -591,7 +589,7 @@ def _download_douyin_asset(session, urls, media_kind: str, max_bytes: int):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "NoLogo Downloader", "version": "6.2"}
+    return {"ok": True, "service": "NoLogo Downloader", "version": "6.3", "ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe")), "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown") }
 
 @app.post("/api/info")
 def get_info(body: LinkRequest):
