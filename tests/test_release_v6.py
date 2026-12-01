@@ -1,14 +1,14 @@
 import unittest
 
-from app import health, tiktok_format_selector
+from app import audio_volume_is_audible, health, tiktok_format_selector
 
 
 class StableReleaseTests(unittest.TestCase):
-    def test_health_reports_v6_3_and_runtime_tools(self):
+    def test_health_reports_v6_4_and_runtime_tools(self):
         payload = health()
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["service"], "NoLogo Downloader")
-        self.assertEqual(payload["version"], "6.3")
+        self.assertEqual(payload["version"], "6.4")
         self.assertIn("ffmpeg", payload)
         self.assertIn("ffprobe", payload)
         self.assertIn("yt_dlp", payload)
@@ -27,6 +27,13 @@ class StableReleaseTests(unittest.TestCase):
             self.assertIn("[vcodec^=avc1]", selector)
             self.assertIn("[height<=%s]" % quality, selector)
             self.assertIn("[acodec!=none]", selector)
+
+
+    def test_silent_audio_detection_uses_decoded_volume(self):
+        self.assertTrue(audio_volume_is_audible("mean_volume: -18.4 dB"))
+        self.assertFalse(audio_volume_is_audible("mean_volume: -inf dB"))
+        self.assertFalse(audio_volume_is_audible("mean_volume: -72.0 dB"))
+        self.assertFalse(audio_volume_is_audible("no volume report"))
 
     def test_resolution_caps_include_2k_and_4k(self):
         self.assertIn("height<=2160", tiktok_format_selector("2160"))
