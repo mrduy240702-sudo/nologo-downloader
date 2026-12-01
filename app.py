@@ -519,7 +519,7 @@ def has_audio_stream(path: Path) -> bool:
 
 def audio_volume_is_audible(report: str) -> bool:
     """Reject absent or fully silent audio based on FFmpeg volumedetect output."""
-    match = re.search(r"mean_volume:\\s*(-inf|[-+]?\\d+(?:\\.\\d+)?)\\s*dB", report, re.IGNORECASE)
+    match = re.search(r"mean_volume:\s*(-inf|[-+]?\d+(?:\.\d+)?)\s*dB", report, re.IGNORECASE)
     if not match or match.group(1).lower() == "-inf":
         return False
     return float(match.group(1)) > -60.0
