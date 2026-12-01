@@ -12,9 +12,16 @@ class StableReleaseTests(unittest.TestCase):
 
     def test_default_video_download_does_not_force_h264(self):
         selector = tiktok_format_selector("best")
-        self.assertEqual(selector, "bestvideo*+bestaudio/best")
+        self.assertEqual(selector, "bestvideo*+bestaudio/best[acodec!=none]")
         self.assertNotIn("avc1", selector)
         self.assertNotIn("vcodec", selector)
+        self.assertIn("acodec!=none", selector)
+
+    def test_all_tiktok_quality_fallbacks_require_audio(self):
+        for quality in ("2160", "1440", "1080", "720", "480"):
+            selector = tiktok_format_selector(quality)
+            self.assertIn("bestaudio", selector)
+            self.assertIn("[acodec!=none]", selector)
 
     def test_resolution_caps_include_2k_and_4k(self):
         self.assertIn("height<=2160", tiktok_format_selector("2160"))
