@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-app = FastAPI(title="NoLogo Downloader", version="6.3")
+app = FastAPI(title="NoLogo Downloader", version="6.4")
 
 # The native NoLogo screen inside Kho của tui calls this API cross-origin.
 # Keep the allow-list exact; this app does not need browser cookies or credentials.
@@ -517,6 +517,26 @@ def has_audio_stream(path: Path) -> bool:
     )
     return result.returncode == 0 and "audio" in result.stdout.lower()
 
+def audio_volume_is_audible(report: str) -> bool:
+    """Reject absent or fully silent audio based on FFmpeg volumedetect output."""
+    match = re.search(r"mean_volume:\s*(-inf|[-+]?\d+(?:\.\d+)?)\s*dB", report, re.IGNORECASE)
+    if not match or match.group(1).lower() == "-inf":
+        return False
+    return float(match.group(1)) > -60.0
+
+
+def has_audible_audio(path: Path) -> bool:
+    """Inspect decoded audio signal, not just whether an audio stream exists."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not has_audio_stream(path):
+        return False
+    result = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostats", "-i", str(path), "-t", "30",
+         "-vn", "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=60
+    )
+    return result.returncode == 0 and audio_volume_is_audible(result.stderr or "")
+
 def mux_external_audio(video_path: Path, audio_path: Path) -> Path:
     """Add a separate public music track without re-encoding the video."""
     ffmpeg = shutil.which("ffmpeg")
@@ -589,7 +609,7 @@ def _download_douyin_asset(session, urls, media_kind: str, max_bytes: int):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "NoLogo Downloader", "version": "6.3", "ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe")), "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown") }
+    return {"ok": True, "service": "NoLogo Downloader", "version": "6.4", "ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe")), "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown") }
 
 @app.post("/api/info")
 def get_info(body: LinkRequest):
@@ -829,9 +849,9 @@ def download(body: LinkRequest):
                 if not candidates:
                     raise FileNotFoundError("Không tìm thấy tệp video sau khi ghép luồng.")
                 path = max(candidates, key=lambda p: p.stat().st_size)
-            if not has_audio_stream(path):
-                # TikTok sometimes exposes audio as a separate format even when
-                # its preferred video format is downloaded without an audio track.
+            if not has_audible_audio(path):
+                # TikTok may expose an audio stream that exists but is silent.
+                # Retry with a separate audio-only download and inspect its signal.
                 audio_dir = Path(temp_dir) / "audio"
                 audio_dir.mkdir(exist_ok=True)
                 audio_opts = {
@@ -853,9 +873,9 @@ def download(body: LinkRequest):
                     )
                 audio_path = max(audio_candidates, key=lambda p: p.stat().st_size)
                 path = mux_external_audio(path, audio_path)
-            if not has_audio_stream(path):
+            if not has_audible_audio(path):
                 raise RuntimeError(
-                    "Không xác minh được luồng âm thanh trong video TikTok sau khi ghép. "
+                    "Không xác minh được tín hiệu âm thanh nghe được trong video TikTok sau khi ghép. "
                     "Mình đã dừng thay vì lưu một MP4 có thể bị mất tiếng."
                 )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", path.name)[:120]
