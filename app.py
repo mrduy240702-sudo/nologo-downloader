@@ -493,19 +493,19 @@ def ydl_options():
 
 def tiktok_format_selector(quality: str) -> str:
     """
-    Prefer the highest-quality source video and best audio as separate streams.
-    Do not force AVC/H.264: that can downgrade resolution when a higher-quality
-    HEVC/AV1 source is available. FFmpeg muxes the streams without re-encoding.
+    Prefer separate video and audio streams. Any combined-format fallback must
+    explicitly contain audio; never silently fall back to a video-only format.
+    Keep the original video codec and resolution (no video re-encoding).
     """
     if quality == "best":
-        return "bestvideo*+bestaudio/best"
+        return "bestvideo*+bestaudio/best[acodec!=none]"
     if quality in {"2160", "1440", "1080", "720", "480"}:
         height = int(quality)
         return (
             f"bestvideo*[height<={height}]+bestaudio/"
-            f"best[height<={height}]"
+            f"best[height<={height}][acodec!=none]"
         )
-    return "bestvideo+bestaudio/best"
+    return "bestvideo+bestaudio/best[acodec!=none]"
 
 
 def has_audio_stream(path: Path) -> bool:
@@ -651,7 +651,8 @@ def get_info(body: LinkRequest):
         formats = [{
             "format_id": f.get("format_id"), "height": f.get("height"),
             "width": f.get("width"), "ext": f.get("ext"),
-            "vcodec": f.get("vcodec"), "tbr": f.get("tbr"),
+            "vcodec": f.get("vcodec"), "acodec": f.get("acodec"),
+            "tbr": f.get("tbr"),
         } for f in (info.get("formats") or [])
           if f.get("vcodec") not in (None, "none")]
         max_height = max((int(f.get("height") or 0) for f in formats), default=0)
@@ -831,9 +832,33 @@ def download(body: LinkRequest):
                     raise FileNotFoundError("Không tìm thấy tệp video sau khi ghép luồng.")
                 path = max(candidates, key=lambda p: p.stat().st_size)
             if not has_audio_stream(path):
+                # TikTok sometimes exposes audio as a separate format even when
+                # its preferred video format is downloaded without an audio track.
+                audio_dir = Path(temp_dir) / "audio"
+                audio_dir.mkdir(exist_ok=True)
+                audio_opts = {
+                    "quiet": True, "no_warnings": True, "noplaylist": True,
+                    "format": "bestaudio",
+                    "outtmpl": str(audio_dir / "tiktok_audio.%(ext)s"),
+                    "retries": 3, "socket_timeout": 45,
+                    "http_headers": {"User-Agent": DESKTOP_UA},
+                }
+                with yt_dlp.YoutubeDL(audio_opts) as audio_ydl:
+                    audio_ydl.extract_info(resolved, download=True)
+                audio_candidates = [
+                    p for p in audio_dir.iterdir()
+                    if p.is_file() and p.stat().st_size > 512
+                ]
+                if not audio_candidates:
+                    raise RuntimeError(
+                        "TikTok không cung cấp được luồng âm thanh riêng để ghép vào video."
+                    )
+                audio_path = max(audio_candidates, key=lambda p: p.stat().st_size)
+                path = mux_external_audio(path, audio_path)
+            if not has_audio_stream(path):
                 raise RuntimeError(
-                    "Tệp video tải về không có luồng âm thanh hợp lệ. "
-                    "Máy chủ không tự hạ độ phân giải để đổi lấy một bản kém chất lượng hơn."
+                    "Không xác minh được luồng âm thanh trong video TikTok sau khi ghép. "
+                    "Mình đã dừng thay vì lưu một MP4 có thể bị mất tiếng."
                 )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", path.name)[:120]
         return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream", filename=safe_name)
