@@ -850,8 +850,8 @@ def download(body: LinkRequest):
                     raise FileNotFoundError("Không tìm thấy tệp video sau khi ghép luồng.")
                 path = max(candidates, key=lambda p: p.stat().st_size)
             if not has_audible_audio(path):
-                # TikTok sometimes exposes audio as a separate format even when
-                # its preferred video format is downloaded without an audio track.
+                # TikTok may expose an audio stream that exists but is silent.
+                # Retry with a separate audio-only download and inspect its signal.
                 audio_dir = Path(temp_dir) / "audio"
                 audio_dir.mkdir(exist_ok=True)
                 audio_opts = {
@@ -873,7 +873,7 @@ def download(body: LinkRequest):
                     )
                 audio_path = max(audio_candidates, key=lambda p: p.stat().st_size)
                 path = mux_external_audio(path, audio_path)
-            if not has_audio_stream(path):
+            if not has_audible_audio(path):
                 raise RuntimeError(
                     "Không xác minh được tín hiệu âm thanh nghe được trong video TikTok sau khi ghép. "
                     "Mình đã dừng thay vì lưu một MP4 có thể bị mất tiếng."
