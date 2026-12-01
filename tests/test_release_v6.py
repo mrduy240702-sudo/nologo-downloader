@@ -4,23 +4,28 @@ from app import health, tiktok_format_selector
 
 
 class StableReleaseTests(unittest.TestCase):
-    def test_health_reports_v6_2(self):
+    def test_health_reports_v6_3_and_runtime_tools(self):
         payload = health()
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["service"], "NoLogo Downloader")
-        self.assertEqual(payload["version"], "6.2")
+        self.assertEqual(payload["version"], "6.3")
+        self.assertIn("ffmpeg", payload)
+        self.assertIn("ffprobe", payload)
+        self.assertIn("yt_dlp", payload)
 
     def test_default_video_download_does_not_force_h264(self):
         selector = tiktok_format_selector("best")
-        self.assertEqual(selector, "bestvideo*+bestaudio/best[acodec!=none]")
-        self.assertNotIn("avc1", selector)
-        self.assertNotIn("vcodec", selector)
+        self.assertIn("bestvideo*[vcodec^=avc1]+bestaudio", selector)
+        self.assertIn("bestvideo*+bestaudio", selector)
+        self.assertIn("best[acodec!=none]", selector)
         self.assertIn("acodec!=none", selector)
 
     def test_all_tiktok_quality_fallbacks_require_audio(self):
         for quality in ("2160", "1440", "1080", "720", "480"):
             selector = tiktok_format_selector(quality)
             self.assertIn("bestaudio", selector)
+            self.assertIn("[vcodec^=avc1]", selector)
+            self.assertIn("[height<=%s]" % quality, selector)
             self.assertIn("[acodec!=none]", selector)
 
     def test_resolution_caps_include_2k_and_4k(self):
