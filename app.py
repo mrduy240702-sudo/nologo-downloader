@@ -502,7 +502,8 @@ def tiktok_format_selector(quality: str) -> str:
     cap_filter = f"[height<={cap}]" if cap else ""
     avc = f"bestvideo*[vcodec^=avc1]{cap_filter}+bestaudio"
     any_video = f"bestvideo*{cap_filter}+bestaudio"
-    combined = f"best{cap_filter}[acodec!=none]"
+    # [vcodec!=none] keeps audio-only formats (e.g. slideshow music) out of the fallback.
+    combined = f"best{cap_filter}[acodec!=none][vcodec!=none]"
     return f"{avc}/{any_video}/{combined}"
 
 
@@ -516,6 +517,43 @@ def has_audio_stream(path: Path) -> bool:
         capture_output=True, text=True, timeout=20
     )
     return result.returncode == 0 and "audio" in result.stdout.lower()
+
+def has_video_stream(path: Path) -> bool:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return True  # cannot verify; do not block
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v",
+         "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, timeout=20
+    )
+    return result.returncode == 0 and "video" in result.stdout.lower()
+
+
+def tiktok_video_formats(info) -> list:
+    """Formats that really contain a video stream (audio-only music tracks excluded)."""
+    return [f for f in (info.get("formats") or [])
+            if f.get("vcodec") not in (None, "none")]
+
+
+def build_tiktok_photo_zip(url: str) -> Path:
+    temp_dir = Path(tempfile.mkdtemp(prefix="nologo_photos_"))
+    gallery_dl(
+        "--no-mtime", "-D", str(temp_dir),
+        "-o", "extractor.tiktok.audio=false",
+        "-o", "extractor.tiktok.videos=false",
+        url, timeout=180
+    )
+    files = [p for p in temp_dir.rglob("*") if p.is_file()]
+    if not files:
+        raise RuntimeError("Không tải được ảnh nào từ album.")
+    zip_path = temp_dir / "tiktok-photo-album.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in files:
+            if path != zip_path:
+                archive.write(path, path.relative_to(temp_dir))
+    return zip_path
+
 
 def audio_volume_is_audible(report: str) -> bool:
     """Reject absent or fully silent audio based on FFmpeg volumedetect output."""
@@ -611,6 +649,26 @@ def _download_douyin_asset(session, urls, media_kind: str, max_bytes: int):
 def health():
     return {"ok": True, "service": "NoLogo Downloader", "version": "6.4", "ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe")), "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown") }
 
+@app.get("/api/formats")
+def list_formats(url: str):
+    """Diagnostics: show which streams yt-dlp can see for a TikTok link (like `yt-dlp -F`)."""
+    original_url = validate_url(url)
+    if platform_for(original_url) != "TikTok":
+        raise HTTPException(400, "Chỉ dùng cho link TikTok.")
+    resolved = resolve_public_url(original_url, "TikTok")
+    with yt_dlp.YoutubeDL(ydl_options()) as ydl:
+        info = ydl.extract_info(resolved, download=False)
+    return {
+        "resolved_url": resolved,
+        "title": info.get("title"),
+        "formats": [{
+            "id": f.get("format_id"), "ext": f.get("ext"),
+            "res": f"{f.get('width')}x{f.get('height')}",
+            "vcodec": f.get("vcodec"), "acodec": f.get("acodec"),
+            "tbr": f.get("tbr"), "note": f.get("format_note"),
+        } for f in (info.get("formats") or [])],
+    }
+
 @app.post("/api/info")
 def get_info(body: LinkRequest):
     original_url = validate_url(body.url)
@@ -666,13 +724,28 @@ def get_info(body: LinkRequest):
             info = ydl.extract_info(resolved, download=False)
         if not info:
             raise ValueError("Nguồn không trả về thông tin bài đăng.")
+        if not tiktok_video_formats(info):
+            # yt-dlp only exposed the music track. This is typically a photo/slideshow
+            # post reached through a /video/ URL; fall back to the photo downloader.
+            try:
+                images = tiktok_photo_urls(resolved)
+            except Exception:
+                raise RuntimeError(
+                    "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh). "
+                    "Có thể bài bị giới hạn hoặc TikTok đổi cấu trúc."
+                )
+            return {
+                "title": info.get("title") or "TikTok Photo Mode",
+                "thumbnail": images[0], "platform": "TikTok",
+                "media_type": "photos", "image_count": len(images), "formats": [],
+                "note": "Bài này là album ảnh kèm nhạc, sẽ được tải thành file ZIP.",
+            }
         formats = [{
             "format_id": f.get("format_id"), "height": f.get("height"),
             "width": f.get("width"), "ext": f.get("ext"),
             "vcodec": f.get("vcodec"), "acodec": f.get("acodec"),
             "tbr": f.get("tbr"),
-        } for f in (info.get("formats") or [])
-          if f.get("vcodec") not in (None, "none")]
+        } for f in tiktok_video_formats(info)]
         max_height = max((int(f.get("height") or 0) for f in formats), default=0)
         return {
             "title": info.get("title") or "TikTok video",
@@ -799,27 +872,33 @@ def download(body: LinkRequest):
     except Exception as exc:
         raise HTTPException(422, f"Không mở được link TikTok: {str(exc)[:500]}")
 
+    def photo_zip_response():
+        zip_path = build_tiktok_photo_zip(resolved)
+        return FileResponse(zip_path, media_type="application/zip", filename=zip_path.name)
+
     if is_tiktok_photo(resolved):
-        temp_dir = Path(tempfile.mkdtemp(prefix="nologo_photos_"))
         try:
-            gallery_dl(
-                "--no-mtime", "-D", str(temp_dir),
-                "-o", "extractor.tiktok.audio=false",
-                "-o", "extractor.tiktok.videos=false",
-                resolved, timeout=180
-            )
-            files = [p for p in temp_dir.rglob("*") if p.is_file()]
-            if not files:
-                raise RuntimeError("Không tải được ảnh nào từ album.")
-            zip_path = temp_dir / "tiktok-photo-album.zip"
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-                for path in files:
-                    if path != zip_path:
-                        archive.write(path, path.relative_to(temp_dir))
-            return FileResponse(zip_path, media_type="application/zip",
-                                filename=zip_path.name)
+            return photo_zip_response()
         except Exception as exc:
             raise HTTPException(422, f"Tải album ảnh thất bại: {str(exc)[:650]}")
+
+    # Slideshow posts can arrive through a /video/ URL; yt-dlp then lists only audio.
+    try:
+        with yt_dlp.YoutubeDL(ydl_options()) as probe_ydl:
+            probe_info = probe_ydl.extract_info(resolved, download=False)
+        if probe_info and not tiktok_video_formats(probe_info):
+            try:
+                return photo_zip_response()
+            except Exception:
+                raise HTTPException(
+                    422,
+                    "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh), "
+                    "nên mình không trả về file mp3 thay cho video."
+                )
+    except HTTPException:
+        raise
+    except Exception:
+        pass  # let the normal download below report the real error
 
     quality = body.quality if body.quality in {"best", "2160", "1440", "1080", "720", "480"} else "best"
     fmt = tiktok_format_selector(quality)
@@ -849,6 +928,10 @@ def download(body: LinkRequest):
                 if not candidates:
                     raise FileNotFoundError("Không tìm thấy tệp video sau khi ghép luồng.")
                 path = max(candidates, key=lambda p: p.stat().st_size)
+            if not has_video_stream(path):
+                raise RuntimeError(
+                    "Tệp tải về chỉ có âm thanh, không có hình. Mình dừng thay vì lưu nhầm file nhạc."
+                )
             if not has_audible_audio(path):
                 # TikTok may expose an audio stream that exists but is silent.
                 # Retry with a separate audio-only download and inspect its signal.
