@@ -555,6 +555,56 @@ def build_tiktok_photo_zip(url: str) -> Path:
     return zip_path
 
 
+def probe_codecs(path: Path) -> dict:
+    """Return codec names/tags of the first video and audio stream."""
+    ffprobe = shutil.which("ffprobe")
+    info = {"video": None, "video_tag": None, "audio": None}
+    if not ffprobe:
+        return info
+    for kind, key in (("v:0", "video"), ("a:0", "audio")):
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", kind,
+             "-show_entries", "stream=codec_name,codec_tag_string",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=20
+        )
+        parts = (result.stdout or "").strip().split(",")
+        if result.returncode == 0 and parts and parts[0]:
+            info[key] = parts[0].lower()
+            if key == "video" and len(parts) > 1:
+                info["video_tag"] = parts[1].lower()
+    return info
+
+
+def ensure_player_compatible(path: Path) -> Path:
+    """
+    TikTok's separate music track is MP3. MP3 inside an MP4 plays silently on
+    iPhone/iOS players, and HEVC tagged hev1 is not recognised by Apple players.
+    Re-wrap without touching the video: audio -> AAC only when needed,
+    HEVC -> hvc1 tag.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return path
+    codecs = probe_codecs(path)
+    needs_aac = codecs["audio"] not in (None, "aac")
+    needs_hvc1 = codecs["video"] == "hevc" and codecs["video_tag"] != "hvc1"
+    if not needs_aac and not needs_hvc1:
+        return path
+    output_path = path.with_name(path.stem + "_compat.mp4")
+    cmd = [ffmpeg, "-y", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"]
+    if needs_hvc1:
+        cmd += ["-tag:v", "hvc1"]
+    cmd += ["-c:a", "aac", "-b:a", "192k"] if needs_aac else ["-c:a", "copy"]
+    cmd += ["-movflags", "+faststart", str(output_path)]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if result.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1024:
+        if not needs_aac or has_audible_audio(output_path):
+            return output_path
+    output_path.unlink(missing_ok=True)
+    return path  # keep the original rather than failing the download
+
+
 def audio_volume_is_audible(report: str) -> bool:
     """Reject absent or fully silent audio based on FFmpeg volumedetect output."""
     match = re.search(r"mean_volume:\s*(-inf|[-+]?\d+(?:\.\d+)?)\s*dB", report, re.IGNORECASE)
@@ -729,10 +779,10 @@ def get_info(body: LinkRequest):
             # post reached through a /video/ URL; fall back to the photo downloader.
             try:
                 images = tiktok_photo_urls(resolved)
-            except Exception:
+            except Exception as photo_exc:
                 raise RuntimeError(
-                    "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh). "
-                    "Có thể bài bị giới hạn hoặc TikTok đổi cấu trúc."
+                    "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh) "
+                    "và cũng không đọc được ảnh. Chi tiết: " + str(photo_exc)[:300]
                 )
             return {
                 "title": info.get("title") or "TikTok Photo Mode",
@@ -889,11 +939,12 @@ def download(body: LinkRequest):
         if probe_info and not tiktok_video_formats(probe_info):
             try:
                 return photo_zip_response()
-            except Exception:
+            except Exception as photo_exc:
                 raise HTTPException(
                     422,
                     "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh), "
-                    "nên mình không trả về file mp3 thay cho video."
+                    "nên mình không trả về file mp3 thay cho video. Chi tiết: "
+                    + str(photo_exc)[:300]
                 )
     except HTTPException:
         raise
@@ -961,6 +1012,7 @@ def download(body: LinkRequest):
                     "Không xác minh được tín hiệu âm thanh nghe được trong video TikTok sau khi ghép. "
                     "Mình đã dừng thay vì lưu một MP4 có thể bị mất tiếng."
                 )
+        path = ensure_player_compatible(path)
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", path.name)[:120]
         return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream", filename=safe_name)
     except Exception as exc:
