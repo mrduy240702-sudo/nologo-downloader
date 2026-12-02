@@ -493,10 +493,9 @@ def ydl_options():
 
 def tiktok_format_selector(quality: str) -> str:
     """
-    Prefer AVC/H.264 first because some TikTok HEVC/bytevc1 downloads have
-    been reported with missing or unusable audio. Fall back to other codecs
-    only when TikTok does not expose an AVC stream. Every combined fallback
-    must contain audio; never select a video-only format.
+    Prefer TikTok's native combined (video+audio) stream so sound stays in sync,
+    then fall back to separate video + audio. Never select audio-only or
+    video-only output.
     """
     cap = int(quality) if quality in {"2160", "1440", "1080", "720", "480"} else None
     cap_filter = f"[height<={cap}]" if cap else ""
@@ -504,7 +503,13 @@ def tiktok_format_selector(quality: str) -> str:
     any_video = f"bestvideo*{cap_filter}+bestaudio"
     # [vcodec!=none] keeps audio-only formats (e.g. slideshow music) out of the fallback.
     combined = f"best{cap_filter}[acodec!=none][vcodec!=none]"
-    return f"{avc}/{any_video}/{combined}"
+    # TikTok's own playback stream (video + original mixed audio in one file) is the
+    # only one guaranteed to be in sync. Separately listed video-only streams plus the
+    # standalone "music" mp3 can have a different speed/length, which is how a clip
+    # ends up slow-motion with mismatched, quiet sound. Prefer the native stream and
+    # only fall back to video-only + separate audio when no such stream exists.
+    native = f"best{cap_filter}[acodec!=none][vcodec!=none][format_note!*=watermarked]"
+    return f"{native}/{avc}/{any_video}/{combined}"
 
 
 def has_audio_stream(path: Path) -> bool:
