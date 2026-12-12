@@ -3,5 +3,7 @@ services:
     name: nologo-downloader
     runtime: python
     plan: free
+    region: singapore
+    healthCheckPath: /api/health
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT

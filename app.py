@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 app = FastAPI(title="NoLogo Downloader", version="6.4")
 
@@ -523,6 +524,11 @@ def has_audio_stream(path: Path) -> bool:
     )
     return result.returncode == 0 and "audio" in result.stdout.lower()
 
+def cleanup_task(directory: Path) -> BackgroundTask:
+    """Delete the temp folder after the file has been sent (avoids filling Render's disk)."""
+    return BackgroundTask(shutil.rmtree, str(directory), ignore_errors=True)
+
+
 def has_video_stream(path: Path) -> bool:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
@@ -929,32 +935,14 @@ def download(body: LinkRequest):
 
     def photo_zip_response():
         zip_path = build_tiktok_photo_zip(resolved)
-        return FileResponse(zip_path, media_type="application/zip", filename=zip_path.name)
+        return FileResponse(zip_path, media_type="application/zip", filename=zip_path.name,
+                            background=cleanup_task(zip_path.parent))
 
     if is_tiktok_photo(resolved):
         try:
             return photo_zip_response()
         except Exception as exc:
             raise HTTPException(422, f"Tải album ảnh thất bại: {str(exc)[:650]}")
-
-    # Slideshow posts can arrive through a /video/ URL; yt-dlp then lists only audio.
-    try:
-        with yt_dlp.YoutubeDL(ydl_options()) as probe_ydl:
-            probe_info = probe_ydl.extract_info(resolved, download=False)
-        if probe_info and not tiktok_video_formats(probe_info):
-            try:
-                return photo_zip_response()
-            except Exception as photo_exc:
-                raise HTTPException(
-                    422,
-                    "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh), "
-                    "nên mình không trả về file mp3 thay cho video. Chi tiết: "
-                    + str(photo_exc)[:300]
-                )
-    except HTTPException:
-        raise
-    except Exception:
-        pass  # let the normal download below report the real error
 
     quality = body.quality if body.quality in {"best", "2160", "1440", "1080", "720", "480"} else "best"
     fmt = tiktok_format_selector(quality)
@@ -968,7 +956,21 @@ def download(body: LinkRequest):
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(resolved, download=True)
+            # One extraction only: read the post once, decide, then download in the same
+            # session (keeps cookies) instead of extracting the page two or three times.
+            raw = ydl.extract_info(resolved, download=False, process=False)
+            if raw and not tiktok_video_formats(raw):
+                # Only the music track is exposed: slideshow/photo post.
+                try:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return photo_zip_response()
+                except Exception as photo_exc:
+                    raise RuntimeError(
+                        "TikTok không cung cấp luồng video cho bài này (chỉ có âm thanh), "
+                        "nên mình không trả về file mp3 thay cho video. Chi tiết: "
+                        + str(photo_exc)[:300]
+                    )
+            info = ydl.process_ie_result(raw, download=True)
             path = Path(ydl.prepare_filename(info))
             if not path.exists():
                 candidates = [
@@ -1019,8 +1021,10 @@ def download(body: LinkRequest):
                 )
         path = ensure_player_compatible(path)
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", path.name)[:120]
-        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream", filename=safe_name)
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                            filename=safe_name, background=cleanup_task(Path(temp_dir)))
     except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         raise HTTPException(422, f"Tải TikTok thất bại: {str(exc)[:650]}")
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
